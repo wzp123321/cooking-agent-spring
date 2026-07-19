@@ -8,25 +8,27 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
-import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 /**
  * 聊天 Controller
  *
  * 端点：
- *   POST /api/chat/sync      - 同步调用，返回完整结果（interrupted=true 时含 pendingAsk）
- *   POST /api/chat/stream    - SSE 流式调用，含 thinking / answer / interrupt / final / error
- *   POST /api/chat/resume    - HITL 续点：用户做出选择后重新推理
- *   GET  /api/chat/pending   - 拉取会话当前的 pending 中断（断线重连用）
- *   GET  /api/chat/health    - 健康检查
+ *   POST /api/chat             - 同步调用，返回完整结果（interrupted=true 时含 pendingAsk）
+ *   POST /api/chat/sync        - 同上的别名（便于 P8 E2E 与老客户端路径对齐）
+ *   POST /api/chat/stream      - SSE 流式调用，含 progress / tool_call / tool_result /
+ *                                answer / interrupt / final / end / error + 每 15s 心跳
+ *   POST /api/chat/resume      - HITL 续点：用户做出选择后重新推理
+ *   POST /api/chat/continue    - 同上的别名（与原 cooking-agent 路径一致）
+ *   GET  /api/chat/pending     - 拉取会话当前的 pending 中断（断线重连用）
+ *   GET  /api/chat/health      - 健康检查
  */
 @RestController
 @RequestMapping("/api/chat")
@@ -35,12 +37,15 @@ public class ChatController {
     private static final Logger log = LoggerFactory.getLogger(ChatController.class);
 
     private final CookingAgentService agentService;
+    private final SseConnectionManager sseManager;
     private final ObjectMapper objectMapper;
-    private final ExecutorService sseExecutor = Executors.newCachedThreadPool();
 
     @Autowired
-    public ChatController(CookingAgentService agentService, ObjectMapper objectMapper) {
+    public ChatController(CookingAgentService agentService,
+                          SseConnectionManager sseManager,
+                          ObjectMapper objectMapper) {
         this.agentService = agentService;
+        this.sseManager = sseManager;
         this.objectMapper = objectMapper;
     }
 
@@ -53,38 +58,32 @@ public class ChatController {
         return resultAsMap(result);
     }
 
+    /** POST /api/chat - 与原 cooking-agent 1:1 路径 */
+    @PostMapping
+    public Map<String, Object> chat(@RequestBody ChatRequest req) throws Exception {
+        return sync(req);
+    }
+
     /**
      * SSE 流式调用
+     *
+     * 心跳：每 15s 推送一次 ping 事件（由 SseConnectionManager 调度）
+     * 超时：默认 5 分钟（覆盖 Spring MVC 60s 默认）
+     * 完成：业务流发出 end 事件后，Controller 主动关闭 emitter
      */
     @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter stream(@RequestBody ChatRequest req) {
-        SseEmitter emitter = new SseEmitter(60_000L);  // 60s 超时
-        sseExecutor.execute(() -> {
-            try {
-                // 心跳
-                emitter.send(SseEmitter.event().name("ping").data("connected"));
-
-                agentService.stream(req.sessionId(), req.message())
-                        .doOnNext(event -> sendEvent(emitter, event))
-                        .doOnError(err -> {
-                            log.error("SSE error", err);
-                            sendEvent(emitter, AgentEvent.error(err.getMessage()));
-                            emitter.completeWithError(err);
-                        })
-                        .doOnComplete(() -> {
-                            try {
-                                emitter.send(SseEmitter.event().name("close").data("done"));
-                            } catch (IOException ignored) {}
-                            emitter.complete();
-                        })
-                        .subscribe();
-
-                Thread.sleep(100);
-            } catch (Exception e) {
-                log.error("SSE startup error", e);
-                emitter.completeWithError(e);
-            }
-        });
+        SseEmitter emitter = sseManager.createEmitter();
+        agentService.stream(req.sessionId(), req.message())
+                .doOnNext(event -> forwardEvent(emitter, event))
+                .doOnError(err -> {
+                    log.error("SSE 流式错误", err);
+                    sseManager.send(emitter, "error",
+                            err.getMessage() == null ? "unknown" : err.getMessage(), Map.of());
+                    sseManager.completeWithError(emitter, err);
+                })
+                .doOnComplete(() -> sseManager.complete(emitter))
+                .subscribe();
         return emitter;
     }
 
@@ -95,6 +94,12 @@ public class ChatController {
     public Map<String, Object> resume(@RequestBody ResumeRequest req) throws Exception {
         CookingAgentResult result = agentService.resume(req.sessionId(), req.choice());
         return resultAsMap(result);
+    }
+
+    /** POST /api/chat/continue - 与原 cooking-agent 1:1 路径 */
+    @PostMapping("/continue")
+    public Map<String, Object> continueChat(@RequestBody ResumeRequest req) throws Exception {
+        return resume(req);
     }
 
     /**
@@ -122,6 +127,20 @@ public class ChatController {
         return Map.of("status", "ok", "service", "cooking-agent");
     }
 
+    // ── 异常映射：把 Service 层异常翻译为正确的 HTTP 状态码 ──
+
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<Map<String, Object>> handleBadRequest(IllegalArgumentException e) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(Map.of("code", 400, "message", e.getMessage()));
+    }
+
+    @ExceptionHandler(IllegalStateException.class)
+    public ResponseEntity<Map<String, Object>> handleConflict(IllegalStateException e) {
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .body(Map.of("code", 404, "message", e.getMessage()));
+    }
+
     // ── 工具方法 ───────────────────────────────────────────
 
     private Map<String, Object> resultAsMap(CookingAgentResult result) {
@@ -139,18 +158,14 @@ public class ChatController {
         return Map.of("code", 0, "data", data);
     }
 
-    private void sendEvent(SseEmitter emitter, AgentEvent event) {
-        try {
-            String json = objectMapper.writeValueAsString(Map.of(
-                    "type", event.type(),
-                    "content", event.content(),
-                    "meta", event.meta(),
-                    "ts", event.timestamp()
-            ));
-            emitter.send(SseEmitter.event().name(event.type()).data(json));
-        } catch (IOException e) {
-            log.warn("SSE send failed: {}", e.getMessage());
+    /** 把 AgentEvent 转发给 SseConnectionManager 统一推送 */
+    private void forwardEvent(SseEmitter emitter, AgentEvent event) {
+        // 业务 end 事件触发后，Controller 主动关闭（但心跳任务会被 onCompletion 回调清理）
+        if ("end".equals(event.type())) {
+            sseManager.complete(emitter);
+            return;
         }
+        sseManager.send(emitter, event.type(), event.content(), event.meta());
     }
 
     /** 同步/流式请求体 */

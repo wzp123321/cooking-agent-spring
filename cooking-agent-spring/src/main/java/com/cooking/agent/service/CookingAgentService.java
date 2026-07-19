@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Agent 主服务
@@ -29,9 +30,24 @@ import java.util.UUID;
  * 整合 LLM + Graph + 历史 + 流式输出
  * 提供：
  *   - chat(): 同步完整推理，返回最终结果
- *   - stream(): 流式输出（基于 SseEmitter / SSE），含 thinking / answer / interrupt / final
+ *   - stream(): 流式输出（基于 SseEmitter / SSE），多阶段 progress + 按标点分片
  *   - resume(): 续点，用户选择后再跑一次 graph
  *   - getPending(): 拉取当前会话未回答的 HITL 询问（断线重连用）
+ *
+ * 流式事件类型（见 {@link AgentEvent}）：
+ *   progress(0.0)  准备阶段
+ *   progress(0.1)  历史加载完成
+ *   progress(0.2)  ReAct 推理开始
+ *   progress(0.8)  推理完成，整理答案
+ *   progress(0.95) 持久化完成
+ *   progress(1.0)  全部完成
+ *   tool_call      LLM 决定调用某工具（含工具名 + 参数）
+ *   tool_result    工具返回结果
+ *   answer         答案分片（按标点切分，对中文友好）
+ *   interrupt      HITL 中断
+ *   final          终态
+ *   end            流式显式结束（前端可据此关闭连接）
+ *   error          错误
  */
 @Service
 public class CookingAgentService {
@@ -84,11 +100,8 @@ public class CookingAgentService {
     // ── 流式调用 ───────────────────────────────────────────
 
     /**
-     * 流式输出：每个 chunk 是 Agent 生成过程的一个事件
-     * event types: thinking / tool_call / tool_result / answer / interrupt / final / error
-     *
-     * interrupt 事件会先于 final 发出，前端看到后应停止等待 answer，
-     * 弹出选择 UI；用户选择后再调 POST /api/chat/resume。
+     * 流式输出：每个 chunk 是 Agent 生成过程的一个事件。
+     * 阶段间通过 progress 事件 + percent 推进；答案按中英标点切分推送。
      */
     public Flux<AgentEvent> stream(String sessionId, String userMessage) {
         ensureSession(sessionId);
@@ -96,49 +109,69 @@ public class CookingAgentService {
         String safeSession = sessionId == null ? UUID.randomUUID().toString() : sessionId;
 
         Thread.ofVirtual().name("agent-" + safeSession.substring(0, Math.min(8, safeSession.length()))).start(() -> {
-            StringBuilder finalAnswer = new StringBuilder();
             try {
-                emit(sink, AgentEvent.thinking("开始理解问题..."));
+                emit(sink, AgentEvent.progress("prepare", 0.0, "开始处理请求"));
 
+                // 阶段 1：加载历史
                 List<Map<String, Object>> graphHistory = loadHistoryAsMap(safeSession);
+                emit(sink, AgentEvent.progress("load_history", 0.1,
+                        "已加载 " + graphHistory.size() + " 条历史消息"));
 
-                emit(sink, AgentEvent.thinking("正在推理: " + truncate(userMessage, 50)));
+                // 阶段 2：ReAct 推理
+                emit(sink, AgentEvent.progress("react", 0.2,
+                        "正在推理: " + truncate(userMessage, 50)));
 
                 HitlContext.clear();
                 CookingAgentResult result = graphService.invoke(userMessage, graphHistory, safeSession);
-                finalAnswer.append(result.answer());
+                emit(sink, AgentEvent.progress("react_done", 0.8,
+                        "推理完成，答案长度=" + (result.answer() == null ? 0 : result.answer().length())));
 
-                // 分片推送 answer
+                // 阶段 3：整理答案 + 按标点分片
                 String answer = result.answer();
                 if (answer != null && !answer.isEmpty()) {
-                    int chunkSize = Math.max(1, answer.length() / 20);
-                    for (int i = 0; i < answer.length(); i += chunkSize) {
-                        int end = Math.min(answer.length(), i + chunkSize);
-                        emit(sink, AgentEvent.answerChunk(answer.substring(i, end)));
-                        Thread.sleep(20);
+                    List<String> chunks = splitByPunctuation(answer);
+                    int total = chunks.size();
+                    AtomicInteger idx = new AtomicInteger(0);
+                    for (String chunk : chunks) {
+                        if (chunk.isEmpty()) continue;
+                        emit(sink, AgentEvent.answerChunk(chunk));
+                        // 答案阶段内：0.8 → 0.95
+                        int cur = idx.incrementAndGet();
+                        double p = 0.8 + (0.15 * cur / Math.max(1, total));
+                        emit(sink, AgentEvent.progress("answer", Math.min(0.95, p),
+                                "已输出 " + cur + "/" + total + " 段"));
+                        Thread.sleep(15);
                     }
                 }
 
-                // 中断检测：若 ask_user_choice 工具被调用，发送 interrupt 事件
+                // 阶段 4：中断检测
                 PendingAsk pending = HitlContext.getAndClear();
                 if (pending != null) {
                     persistInterrupt(safeSession, pending);
+                    emit(sink, AgentEvent.progress("interrupt", 0.95,
+                            "已发起 HITL 中断: " + pending.question()));
                     emit(sink, AgentEvent.interrupt(pending));
-                    // 中断状态：不持久化 LLM 包装的"请选择"文本，避免污染历史
                     emit(sink, AgentEvent.finalResult("", safeSession, true, pending));
+                    emit(sink, AgentEvent.end());
                     sink.tryEmitComplete();
                     return;
                 }
 
-                // 正常完成
-                saveExchange(safeSession, userMessage, finalAnswer.toString());
-                emit(sink, AgentEvent.finalResult(result.answer(), safeSession, false, null));
+                // 阶段 5：持久化 + 完成
+                saveExchange(safeSession, userMessage, answer == null ? "" : answer);
+                emit(sink, AgentEvent.progress("persist_done", 0.97, "已保存到数据库"));
+                emit(sink, AgentEvent.finalResult(answer == null ? "" : answer, safeSession, false, null));
+                emit(sink, AgentEvent.progress("done", 1.0, "完成"));
+                emit(sink, AgentEvent.end());
                 sink.tryEmitComplete();
             } catch (Exception e) {
                 log.error("Agent stream error", e);
                 HitlContext.clear();
+                // 错误也走 SSE 事件通道（不再 tryEmitError，否则 Flux 会被中断，
+                // Controller 拿不到完整的 error + end 序列）
                 emit(sink, AgentEvent.error(e.getMessage()));
-                sink.tryEmitError(e);
+                emit(sink, AgentEvent.end());
+                sink.tryEmitComplete();
             }
         });
 
@@ -147,23 +180,12 @@ public class CookingAgentService {
 
     // ── 续点 ───────────────────────────────────────────────
 
-    /**
-     * 用户在 HITL 中断后做出选择，重新触发一次推理。
-     *
-     * 实现思路：
-     *   - 读 pending_interactive，校验 chosenValue 在 options 范围内
-     *   - 把"我选择 X"作为新 user message 写入 history
-     *   - 在 choice_history 里落库用于个性化推荐
-     *   - 清空 pending_interactive
-     *   - 重新调用 graph
-     */
     public CookingAgentResult resume(String sessionId, String chosenValue) throws GraphRunnerException {
         if (sessionId == null || sessionId.isBlank()) {
             throw new IllegalArgumentException("resume 需要 sessionId");
         }
         ensureSession(sessionId);
 
-        // 1) 读取 pending
         Optional<com.cooking.agent.repository.entity.Session> opt = sessionService.findById(sessionId);
         if (opt.isEmpty() || opt.get().getPendingInteractive() == null) {
             throw new IllegalStateException("会话 " + sessionId + " 没有 pending 中断可恢复");
@@ -176,7 +198,6 @@ public class CookingAgentService {
             throw new IllegalStateException("pending_interactive 解析失败: " + e.getMessage(), e);
         }
 
-        // 2) 校验 chosenValue
         String chosenLabel = null;
         if (pending.options() != null) {
             for (com.cooking.agent.tools.dto.AskUserChoiceResult.Choice c : pending.options()) {
@@ -190,11 +211,9 @@ public class CookingAgentService {
             throw new IllegalArgumentException("选项 " + chosenValue + " 不在可选项中");
         }
 
-        // 3) 记录用户选择（驱动个性化推荐）
         choiceHistoryService.record(sessionId, pending.question(), pending.category(), chosenValue);
         log.info("[HITL] session={} q={} category={} chosen={}", sessionId, pending.question(), pending.category(), chosenValue);
 
-        // 4) 构造续点输入：把"我选择 X"作为新的 user message
         String resumeInput = "（系统：用户已选择「" + chosenLabel + "」=" + chosenValue + "，请基于此继续回答上一轮问题）";
         List<Message> history = messageService.listBySession(sessionId);
         List<Map<String, Object>> graphHistory = new ArrayList<>();
@@ -205,19 +224,16 @@ public class CookingAgentService {
             graphHistory.add(entry);
         }
 
-        // 5) 清空 pending 后重新 invoke
         sessionService.clearPendingInteractive(sessionId);
         HitlContext.clear();
         CookingAgentResult result = graphService.invoke(resumeInput, graphHistory, sessionId);
 
-        // 6) 二次中断（理论上很少见，但仍要支持）
         PendingAsk again = HitlContext.getAndClear();
         if (again != null) {
             persistInterrupt(sessionId, again);
             return attachInterrupt(result, again);
         }
 
-        // 7) 正常持久化（不重复保存 user message，因为它已经作为 tool 结果的一部分写在 history 里）
         messageService.insert(sessionId, "user", resumeInput, null, null);
         messageService.insert(sessionId, "assistant", result.answer(), null, null);
         sessionService.touch(sessionId);
@@ -245,6 +261,35 @@ public class CookingAgentService {
     }
 
     // ── 辅助方法 ───────────────────────────────────────────
+
+    /**
+     * 按中英文标点 + 换行把长文本切成短片段。
+     * 每段最长 MAX_CHUNK_LEN，最短 MIN_CHUNK_LEN（避免超长单 chunk）。
+     */
+    private static final int MAX_CHUNK_LEN = 32;
+    private static final int MIN_CHUNK_LEN = 2;
+
+    static List<String> splitByPunctuation(String text) {
+        if (text == null || text.isEmpty()) return List.of();
+        List<String> chunks = new ArrayList<>();
+        StringBuilder buf = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            buf.append(c);
+            boolean isPunc = c == '。' || c == '！' || c == '？'
+                    || c == ';' || c == '；'
+                    || c == '.' || c == '!' || c == '?'
+                    || c == '\n';
+            if (isPunc || buf.length() >= MAX_CHUNK_LEN) {
+                if (buf.length() >= MIN_CHUNK_LEN) {
+                    chunks.add(buf.toString());
+                    buf.setLength(0);
+                }
+            }
+        }
+        if (buf.length() > 0) chunks.add(buf.toString());
+        return chunks;
+    }
 
     private List<Map<String, Object>> loadHistoryAsMap(String sessionId) {
         if (sessionId == null) return List.of();
@@ -314,23 +359,35 @@ public class CookingAgentService {
     // ── 流式事件模型 ──────────────────────────────────────
 
     public record AgentEvent(
-            String type,    // thinking / tool_call / tool_result / answer / interrupt / final / error
+            String type,    // progress / thinking / tool_call / tool_result / answer / interrupt / final / end / error
             String content,
             Map<String, Object> meta,
             long timestamp
     ) {
+        /** 阶段进度事件：phase=阶段名，percent=0..1，message=人类可读描述 */
+        public static AgentEvent progress(String phase, double percent, String message) {
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("phase", phase);
+            meta.put("percent", Math.max(0.0, Math.min(1.0, percent)));
+            return new AgentEvent("progress", message, meta, System.currentTimeMillis());
+        }
+
         public static AgentEvent thinking(String text) {
             return new AgentEvent("thinking", text, Map.of(), System.currentTimeMillis());
         }
+
         public static AgentEvent answerChunk(String chunk) {
             return new AgentEvent("answer", chunk, Map.of(), System.currentTimeMillis());
         }
+
         public static AgentEvent toolCall(String name, Map<String, Object> args) {
             return new AgentEvent("tool_call", name, args, System.currentTimeMillis());
         }
+
         public static AgentEvent toolResult(String name, Object result) {
             return new AgentEvent("tool_result", name, Map.of("result", result), System.currentTimeMillis());
         }
+
         public static AgentEvent interrupt(PendingAsk pending) {
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("question", pending.question());
@@ -338,6 +395,7 @@ public class CookingAgentService {
             meta.put("category", pending.category());
             return new AgentEvent("interrupt", pending.question(), meta, System.currentTimeMillis());
         }
+
         public static AgentEvent finalResult(String answer, String sessionId, boolean interrupted, PendingAsk pending) {
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("session_id", sessionId);
@@ -349,6 +407,12 @@ public class CookingAgentService {
             }
             return new AgentEvent("final", answer == null ? "" : answer, meta, System.currentTimeMillis());
         }
+
+        /** 流式显式结束（区别于 close：end 是"业务完成"信号，close 是传输层关闭） */
+        public static AgentEvent end() {
+            return new AgentEvent("end", "", Map.of(), System.currentTimeMillis());
+        }
+
         public static AgentEvent error(String message) {
             return new AgentEvent("error", message, Map.of(), System.currentTimeMillis());
         }

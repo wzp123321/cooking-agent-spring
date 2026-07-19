@@ -134,9 +134,11 @@ class ChatControllerHitlTest {
                 "sessionId", sessionId,
                 "choice", "spicy");
 
+        // IllegalStateException → 404 NOT_FOUND（@ExceptionHandler 处理）
         mockMvc().perform(post("/api/chat/resume")
                         .contentType("application/json")
                         .content(objectMapper.writeValueAsString(body)))
-                .andExpect(status().is5xxServerError());
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value(404));
     }
 }
