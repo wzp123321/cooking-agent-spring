@@ -1,0 +1,33 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:cooking_test;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration-h2
+    baseline-on-migrate: true
+
+  ai:
+    openai:
+      api-key: test-key
+      base-url: http://localhost:0
+      chat:
+        options:
+          model: deepseek-chat
+
+  # 测试环境跳过 Spring AI 自动配置
+  autoconfigure:
+    exclude:
+      - org.springframework.ai.autoconfigure.openai.OpenAiChatAutoConfiguration
+      - org.springframework.ai.autoconfigure.openai.OpenAiImageAutoConfiguration
+      - org.springframework.ai.autoconfigure.openai.OpenAiEmbeddingAutoConfiguration
+      - org.springframework.ai.autoconfigure.openai.OpenAiAudioSpeechAutoConfiguration
+      - org.springframework.ai.autoconfigure.openai.OpenAiAudioTranscriptionAutoConfiguration
+      - org.springframework.ai.autoconfigure.openai.OpenAiModerationAutoConfiguration
+
+logging:
+  level:
+    com.cooking.agent: DEBUG

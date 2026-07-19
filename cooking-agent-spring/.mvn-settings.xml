@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<settings xmlns="http://maven.apache.org/SETTINGS/1.0.0">
+    <localRepository>C:\Users\wanzh\.m2\repository</localRepository>
+    <mirrors>
+        <mirror>
+            <id>aliyun-public</id>
+            <name>Aliyun Public Mirror</name>
+            <url>https://maven.aliyun.com/repository/public</url>
+            <mirrorOf>*,!central,!spring-milestones</mirrorOf>
+        </mirror>
+    </mirrors>
+</settings>
